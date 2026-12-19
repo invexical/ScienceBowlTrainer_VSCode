@@ -2,7 +2,16 @@
 
 Install: py -m pip install --upgrade "streamlit>=1.50" pandas requests beautifulsoup4 pymupdf
 Run:     py -m streamlit run app.py
-Forgot the coach password: py app.py reset-password USERNAME
+Forgot the coach password (on your own computer): py app.py reset-password USERNAME
+
+SAVING DATA PERMANENTLY WHEN HOSTED (Streamlit Community Cloud erases local files on restart):
+  1. Create a free Postgres database (for example at neon.com) and copy its connection string.
+  2. In your app's Settings -> Secrets add:
+         DATABASE_URL = "postgresql://user:password@host/dbname?sslmode=require"
+         COACH_CODE = "a private phrase"      (needed to create or restore a coach account)
+  3. requirements.txt must list: streamlit>=1.50, pandas, requests, beautifulsoup4, pymupdf,
+     altair, sqlalchemy, psycopg2-binary. Then reboot the app.
+Without DATABASE_URL the app saves to the local file science_bowl.db, which is fine on your own computer.
 
 Questions: output/questions.csv (your PDFs), output/doe_hs_questions.csv (DOE importer)
 Accounts and practice data: science_bowl.db (back this file up)
@@ -14,12 +23,14 @@ import hmac
 import html as html_lib
 import io
 import json
+import os
 import random
 import re
 import secrets
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections import defaultdict
@@ -750,7 +761,6 @@ def import_doe_all(progress=None):
 PROGRESS_FILE = BASE / "practice_progress.json"   # files from the earlier, no-login version
 HISTORY_FILE = BASE / "practice_history.json"
 BOOKMARK_FILE = BASE / "practice_bookmarks.json"
-DB_FILE = BASE / "science_bowl.db"                # accounts and all saved practice data
 GENERATED_FRONTEND = BASE / ".science_bowl_player"
 PRIMARY_FILE = BASE / "output" / "questions.csv"
 POINTS = {"TOSSUP": 4, "BONUS": 10}
@@ -903,19 +913,65 @@ def build_match(pool, pairs):
     return queue
 
 # -----------------------------------------------------------------------------
-# ACCOUNTS AND SAVED DATA  (a local SQLite file: no Firebase, no outside service)
+# ACCOUNTS AND SAVED DATA
+# Saved in a free cloud Postgres database when DATABASE_URL is set (this survives
+# restarts and redeploys on Streamlit Community Cloud). Otherwise it is saved in the
+# local file science_bowl.db, which is fine on your own computer but is erased by
+# free hosts whenever the app restarts.
 # -----------------------------------------------------------------------------
+def app_secret(name):
+    value = os.environ.get(name)
+    if not value:
+        try:
+            value = st.secrets.get(name)
+        except Exception:
+            value = None
+    return str(value).strip() if value else ""
+
+
+def database_url():
+    url = app_secret("DATABASE_URL")
+    if not url:
+        try:  # also accepts [database] url = "..." and Streamlit's [connections.neon] url = "..."
+            found = st.secrets
+            for section in ("database", "db", "postgres", "neon", "supabase"):
+                if section in found and found[section].get("url"):
+                    url = str(found[section]["url"])
+                    break
+            if not url and "connections" in found:
+                for conn in found["connections"].values():
+                    if hasattr(conn, "get") and conn.get("url"):
+                        url = str(conn["url"])
+                        break
+        except Exception:
+            pass
+    url = (url or "").strip().strip("\"'")
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            url = "postgresql+psycopg2://" + url[len(prefix):]
+    return url
+
+
+DB_URL = database_url()
+DB_FILE = BASE / "science_bowl.db"
+
+
+def on_temporary_disk():
+    """True on hosts (like Streamlit Community Cloud) that erase local files on restart."""
+    return not DB_URL and (str(BASE).startswith("/mount/src") or Path.home().as_posix() == "/home/adminuser")
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  display_name TEXT NOT NULL, role TEXT NOT NULL, salt BLOB NOT NULL, password_hash BLOB NOT NULL,
+  id {PK}, username TEXT NOT NULL {NAME}, display_name TEXT NOT NULL, role TEXT NOT NULL,
+  salt {BLOB} NOT NULL, password_hash {BLOB} NOT NULL,
   prefs TEXT NOT NULL DEFAULT '{}', failed INTEGER NOT NULL DEFAULT 0,
-  locked_until REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+  locked_until {REAL} NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, event_id TEXT NOT NULL,
+  id {PK}, user_id INTEGER NOT NULL, event_id TEXT NOT NULL,
   session_id TEXT, mode TEXT, question_id TEXT NOT NULL, category TEXT, type TEXT, format TEXT,
   question TEXT, official_answer TEXT, your_answer TEXT, correct INTEGER NOT NULL, status TEXT,
-  buzz_percent REAL, words_heard INTEGER, words_total INTEGER, response_seconds REAL,
+  buzz_percent {REAL}, words_heard INTEGER, words_total INTEGER, response_seconds {REAL},
   interrupted INTEGER NOT NULL DEFAULT 0, source_file TEXT, source_url TEXT, created_at TEXT NOT NULL,
   UNIQUE(user_id, event_id));
 CREATE INDEX IF NOT EXISTS attempts_user ON attempts(user_id, created_at);
@@ -924,39 +980,185 @@ CREATE TABLE IF NOT EXISTS notes(user_id INTEGER, question_id TEXT, note TEXT, P
 CREATE TABLE IF NOT EXISTS legacy(user_id INTEGER, question_id TEXT, seen INTEGER, correct INTEGER,
   PRIMARY KEY(user_id, question_id));
 CREATE TABLE IF NOT EXISTS assignments(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, question_ids TEXT NOT NULL,
+  id {PK}, title TEXT NOT NULL, question_ids TEXT NOT NULL,
   due TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reports(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, question_id TEXT, reason TEXT, created_at TEXT);
+  id {PK}, user_id INTEGER, question_id TEXT, reason TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS hidden(question_id TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)
 """
+TABLE_ORDER = ["users", "attempts", "bookmarks", "notes", "legacy", "assignments", "reports", "hidden", "settings"]
+SERIAL_TABLES = ["users", "attempts", "assignments", "reports"]
+
+
+def schema_statements(postgres):
+    text = SCHEMA
+    for key, local, cloud in [("{PK}", "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY"),
+                              ("{BLOB}", "BLOB", "BYTEA"), ("{REAL}", "REAL", "DOUBLE PRECISION"),
+                              ("{NAME}", "UNIQUE COLLATE NOCASE", "")]:
+        text = text.replace(key, cloud if postgres else local)
+    statements = [s.strip() for s in text.split(";") if s.strip()]
+    if postgres:
+        statements.append("CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower ON users(lower(username))")
+    return statements
+
+
+@st.cache_resource(show_spinner=False)
+def get_engine(url):
+    from sqlalchemy import create_engine
+    return create_engine(url, pool_size=5, max_overflow=5, pool_pre_ping=True, pool_recycle=300)
+
+
+def to_dialect(sql, postgres):
+    """The app writes SQLite-style SQL; translate the few differences for Postgres."""
+    if not postgres:
+        return sql
+    sql = sql.replace("?", "%s")
+    match = re.match(r"\s*INSERT OR IGNORE INTO (.*)$", sql, re.S | re.I)
+    return f"INSERT INTO {match.group(1)} ON CONFLICT DO NOTHING" if match else sql
+
+
+class Conn:
+    def __init__(self, raw, postgres):
+        self.raw, self.postgres = raw, postgres
+
+    def execute(self, sql, args=(), returning=False):
+        if self.postgres:
+            from psycopg2.extras import RealDictCursor
+            cur = self.raw.cursor(cursor_factory=RealDictCursor)
+        else:
+            cur = self.raw.cursor()
+        sql = to_dialect(sql, self.postgres)
+        cur.execute(sql + (" RETURNING id" if returning and self.postgres else ""), tuple(args))
+        return cur
+
+    def insert_id(self, sql, args=()):
+        """Run an INSERT and return the new row's id, or None if it was ignored as a duplicate."""
+        if not self.postgres:
+            cur = self.execute(sql, args)
+            return cur.lastrowid if cur.rowcount else None
+        cur = self.execute(sql, args, returning=True)
+        row = cur.fetchone()
+        return row["id"] if row else None
+
+
+_READS = {}   # reads are remembered for one page run, and forgotten whenever something is saved
 
 
 @contextmanager
-def db():
-    con = sqlite3.connect(DB_FILE, timeout=15)
-    con.row_factory = sqlite3.Row
+def db(write=False):
+    if DB_URL:
+        raw = get_engine(DB_URL).raw_connection()
+    else:
+        raw = sqlite3.connect(DB_FILE, timeout=15)
+        raw.row_factory = sqlite3.Row
     try:
-        with con:
-            yield con
+        yield Conn(raw, bool(DB_URL))
+        raw.commit()
+    except Exception:
+        raw.rollback()
+        raise
     finally:
-        con.close()
+        raw.close()
+        if write:
+            _READS.clear()
+
+
+@st.cache_resource(show_spinner=False)
+def prepare_cloud_schema(url):
+    with db(write=True) as con:
+        con.execute("SELECT pg_advisory_xact_lock(7291)")   # several visitors may start at once
+        for statement in schema_statements(True):
+            con.execute(statement)
+    return True
 
 
 def init_db():
-    with db() as con:
-        con.executescript(SCHEMA)
+    if DB_URL:
+        prepare_cloud_schema(DB_URL)
+    else:
+        with db(write=True) as con:
+            for statement in schema_statements(False):
+                con.execute(statement)
 
 
 def query(sql, args=()):
-    with db() as con:
-        return [dict(r) for r in con.execute(sql, args)]
+    key = (sql, tuple(args))
+    if key not in _READS:
+        with db() as con:
+            _READS[key] = [dict(r) for r in con.execute(sql, args).fetchall()]
+    return [dict(r) for r in _READS[key]]
 
 
 def execute(sql, args=()):
-    with db() as con:
-        return con.execute(sql, args).lastrowid
+    with db(write=True) as con:
+        con.execute(sql, args)
+
+
+def is_duplicate(exc):
+    return any(c.__name__ in ("IntegrityError", "UniqueViolation") for c in type(exc).__mro__)
+
+
+def backup_bytes():
+    """A portable SQLite copy of everything, whichever database is in use."""
+    handle = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    handle.close()
+    path = Path(handle.name)
+    try:
+        out = sqlite3.connect(path)
+        for statement in schema_statements(False):
+            out.execute(statement)
+        for table in TABLE_ORDER:
+            rows = query(f"SELECT * FROM {table}")
+            if rows:
+                cols = list(rows[0])
+                out.executemany(f"INSERT INTO {table}({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                                [[bytes(v) if isinstance(v, memoryview) else v for v in r.values()] for r in rows])
+        out.commit()
+        out.close()
+        return path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def restore_backup(data):
+    """Copy an uploaded backup into an EMPTY database. Returns (message, ok)."""
+    if query("SELECT 1 FROM users LIMIT 1"):
+        return "This database already has accounts, so nothing was changed.", False
+    handle = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    handle.write(data)
+    handle.close()
+    path = Path(handle.name)
+    try:
+        src = sqlite3.connect(path)
+        src.row_factory = sqlite3.Row
+        have = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"users", "attempts"} <= have:
+            return "That file is not a Science Bowl Trainer backup.", False
+        counts = {}
+        with db(write=True) as con:
+            for table in TABLE_ORDER:
+                if table not in have:
+                    continue
+                target = [d[0] for d in con.execute(f"SELECT * FROM {table} LIMIT 0").description]
+                rows = src.execute(f"SELECT * FROM {table}").fetchall()
+                counts[table] = len(rows)
+                if not rows:
+                    continue
+                cols = [c for c in rows[0].keys() if c in target]
+                marks = ",".join("?" * len(cols))
+                for row in rows:
+                    con.execute(f"INSERT INTO {table}({','.join(cols)}) VALUES({marks})", [row[c] for c in cols])
+            if DB_URL:   # let new rows keep counting up from the restored ids
+                for table in SERIAL_TABLES:
+                    con.execute(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+                                f"(SELECT COALESCE(MAX(id), 0) + 1 FROM {table}), false)")
+        src.close()
+        return f"Restored {counts.get('users', 0)} accounts and {counts.get('attempts', 0)} attempts.", True
+    except sqlite3.DatabaseError:
+        return "That file could not be read as a backup.", False
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def utc_now():
@@ -979,26 +1181,31 @@ def create_user(username, display_name, password, role="student"):
     if password_problem(password):
         return None, password_problem(password)
     salt = secrets.token_bytes(16)
-    try:
-        uid = execute("INSERT INTO users(username, display_name, role, salt, password_hash, created_at) "
-                      "VALUES(?,?,?,?,?,?)",
-                      (username, clean_cell(display_name)[:40] or username, role, salt,
-                       hash_password(password, salt), utc_now()))
-    except sqlite3.IntegrityError:
+    if query("SELECT 1 FROM users WHERE lower(username)=lower(?)", (username,)):
         return None, "That username is taken."
+    try:
+        with db(write=True) as con:
+            uid = con.insert_id("INSERT INTO users(username, display_name, role, salt, password_hash, created_at) "
+                                "VALUES(?,?,?,?,?,?)",
+                                (username, clean_cell(display_name)[:40] or username, role, salt,
+                                 hash_password(password, salt), utc_now()))
+    except Exception as exc:
+        if is_duplicate(exc):
+            return None, "That username is taken."
+        raise
     return uid, None
 
 
 def authenticate(username, password):
     """Return (user_id, None) or (None, error message). Locks for a minute after 5 bad tries."""
-    rows = query("SELECT * FROM users WHERE username=?", (clean_cell(username),))
+    rows = query("SELECT * FROM users WHERE lower(username)=lower(?)", (clean_cell(username),))
     if not rows:
         return None, "Wrong username or password."
     row = rows[0]
     wait = row["locked_until"] - time.time()
     if wait > 0:
         return None, f"Too many tries. Wait {int(wait) + 1} seconds."
-    if hmac.compare_digest(hash_password(password, row["salt"]), row["password_hash"]):
+    if hmac.compare_digest(hash_password(password, bytes(row["salt"])), bytes(row["password_hash"])):
         execute("UPDATE users SET failed=0, locked_until=0 WHERE id=?", (row["id"],))
         return row["id"], None
     failed = row["failed"] + 1
@@ -1035,7 +1242,7 @@ def all_users():
 
 
 def delete_user(user_id):
-    with db() as con:
+    with db(write=True) as con:
         for table in ("attempts", "bookmarks", "notes", "legacy", "reports"):
             con.execute(f"DELETE FROM {table} WHERE user_id=?", (user_id,))
         con.execute("DELETE FROM users WHERE id=?", (user_id,))
@@ -1058,12 +1265,10 @@ ATTEMPT_COLUMNS = ["user_id", "event_id", "session_id", "mode", "question_id", "
 
 
 def save_attempt(item):
-    with db() as con:
-        cur = con.execute(
-            f"INSERT OR IGNORE INTO attempts({','.join(ATTEMPT_COLUMNS)}) "
-            f"VALUES({','.join('?' * len(ATTEMPT_COLUMNS))})",
-            [item.get(c) for c in ATTEMPT_COLUMNS])
-        return cur.lastrowid if cur.rowcount else None
+    with db(write=True) as con:
+        return con.insert_id(f"INSERT OR IGNORE INTO attempts({','.join(ATTEMPT_COLUMNS)}) "
+                             f"VALUES({','.join('?' * len(ATTEMPT_COLUMNS))})",
+                             [item.get(c) for c in ATTEMPT_COLUMNS])
 
 
 def attempts_of(user_id):
@@ -1128,7 +1333,8 @@ def import_old_data(user_id):
         seen = int(record.get("seen", 0)) - per_question[qid][0]
         correct = int(record.get("correct", 0)) - per_question[qid][1]
         if seen > 0:
-            execute("INSERT OR REPLACE INTO legacy VALUES(?,?,?,?)",
+            execute("INSERT INTO legacy VALUES(?,?,?,?) ON CONFLICT(user_id, question_id) "
+                    "DO UPDATE SET seen=excluded.seen, correct=excluded.correct",
                     (user_id, qid, seen, max(0, min(seen, correct))))
     for qid in load_json(BOOKMARK_FILE, {}):
         execute("INSERT OR IGNORE INTO bookmarks VALUES(?,?)", (user_id, qid))
@@ -1489,39 +1695,85 @@ def sign_out():
     st.rerun()
 
 
+def coach_code_ok(typed):
+    code = app_secret("COACH_CODE")
+    return not code or hmac.compare_digest(typed.strip().encode(), code.encode())
+
+
+def coach_setup_form(coach_exists):
+    code = app_secret("COACH_CODE")
+    if code:
+        st.caption("Enter the coach code you saved as COACH_CODE in the app's secrets.")
+    else:
+        st.info("There is no coach yet, so you can create the first coach account here. "
+                "Tip: add a `COACH_CODE` secret so nobody else can do this.")
+    with st.form("coach_setup"):
+        name = st.text_input("Your name")
+        username = st.text_input("Username")
+        password = st.text_input("Password (6+ characters)", type="password")
+        typed = st.text_input("Coach code", type="password") if code else ""
+        bring = st.checkbox("Copy the practice history saved by the older version of this app into my account",
+                            value=True) if has_old_data() and not coach_exists else False
+        if st.form_submit_button("Create coach account", type="primary", width="stretch"):
+            if not coach_code_ok(typed):
+                st.error("That coach code is not right.")
+                return
+            uid, error = create_user(username, name, password, "coach")
+            if error:
+                st.error(error)
+                return
+            if bring:
+                import_old_data(uid)
+            sign_in(uid)
+
+
+def restore_form():
+    with st.expander("Restore from a backup file"):
+        st.caption("Have a backup (.db) from the coach's **Team → Accounts** page? Restore it here to bring back "
+                   "every account and all practice history. This only works while the database is empty, "
+                   "so do it before anyone signs up.")
+        upload = st.file_uploader("Backup file", type=["db", "sqlite", "sqlite3"], key="restore_file")
+        typed = st.text_input("Coach code", type="password", key="restore_code") if app_secret("COACH_CODE") else ""
+        if upload and st.button("Restore this backup", type="primary"):
+            if not coach_code_ok(typed):
+                st.error("That coach code is not right.")
+                return
+            message, ok = restore_backup(upload.getvalue())
+            if ok:
+                st.success(message + " You can sign in now.")
+                st.rerun()
+            else:
+                st.error(message)
+
+
 def page_login():
-    first_run = not query("SELECT 1 FROM users LIMIT 1")
+    users_exist = bool(query("SELECT 1 FROM users LIMIT 1"))
+    coach_exists = bool(query("SELECT 1 FROM users WHERE role='coach' LIMIT 1"))
     _, middle, _ = st.columns([1, 2, 1])
     with middle:
         hero("🧪 Science Bowl Trainer", "Buzz in, beat the clock, and turn missed questions into points.")
-        if first_run:
-            st.info("**Coach setup.** Create your coach account first. Students sign up after you.")
-            with st.form("setup"):
-                name = st.text_input("Your name")
+        if on_temporary_disk():
+            st.warning("**Heads up for the coach:** this host erases the app's local files whenever it restarts, "
+                       "which deletes accounts. Turn on permanent storage in the coach's **Team → Accounts** tab "
+                       "(or the instructions at the top of `app.py`).")
+        names = ["Sign in", "Create account"]
+        if app_secret("COACH_CODE") or not coach_exists:
+            names.append("Coach setup")
+        tabs = st.tabs(names)
+        with tabs[0]:
+            if not users_exist:
+                st.info("No accounts exist in this database yet. Create one on the next tab. If you had accounts "
+                        "before, the app's storage was reset; restore a backup below.")
+            with st.form("login"):
                 username = st.text_input("Username")
-                password = st.text_input("Password (6+ characters)", type="password")
-                bring = st.checkbox("Copy the practice history already saved on this computer into my account",
-                                    value=True) if has_old_data() else False
-                if st.form_submit_button("Create coach account", type="primary", width="stretch"):
-                    uid, error = create_user(username, name, password, "coach")
+                password = st.text_input("Password", type="password")
+                if st.form_submit_button("Sign in", type="primary", width="stretch"):
+                    uid, error = authenticate(username, password)
                     if error:
                         st.error(error)
                     else:
-                        if bring:
-                            import_old_data(uid)
                         sign_in(uid)
-            return
-        tab_in, tab_new = st.tabs(["Sign in", "Create account"])
-        with tab_in, st.form("login"):
-            username = st.text_input("Username")
-            password = st.text_input("Password", type="password")
-            if st.form_submit_button("Sign in", type="primary", width="stretch"):
-                uid, error = authenticate(username, password)
-                if error:
-                    st.error(error)
-                else:
-                    sign_in(uid)
-        with tab_new, st.form("signup"):
+        with tabs[1], st.form("signup"):
             name = st.text_input("Your name")
             username = st.text_input("Choose a username")
             password = st.text_input("Choose a password (6+ characters)", type="password")
@@ -1536,6 +1788,11 @@ def page_login():
                         st.error(error)
                     else:
                         sign_in(uid)
+        if len(tabs) > 2:
+            with tabs[2]:
+                coach_setup_form(coach_exists)
+        if not users_exist:
+            restore_form()
 
 # -----------------------------------------------------------------------------
 # HOME
@@ -1557,6 +1814,9 @@ def page_home():
     hero(f"Ready to buzz, {user['display_name'].split()[0]}?",
          f"{s['today']} of {goal} questions toward today's goal" + (" · goal reached! 🎉" if s["today"] >= goal else ""))
     st.progress(min(1.0, s["today"] / goal))
+    if user["role"] == "coach" and on_temporary_disk():
+        st.warning("Your data is being saved on this host's temporary disk and will disappear when the app "
+                   "restarts. Open **Team → Accounts** to turn on permanent storage.")
     tiles([("Day streak", f"🔥 {s['streak']}"), ("Accuracy", percent(s["accuracy"])),
            ("Answered", f"{s['total']:,}"), ("Points", f"{s['points']:,}")])
     if not questions:
@@ -2190,6 +2450,41 @@ def coach_reports():
         st.rerun()
 
 
+CLOUD_HELP = """
+**Turn on permanent storage (free, about 5 minutes)**
+
+1. Make a free Postgres database at [neon.com](https://neon.com) (no card needed): create a project and copy the
+   **connection string** (it starts with `postgresql://`).
+2. On Streamlit Community Cloud open your app, then **Settings → Secrets**, and paste:
+   ```toml
+   DATABASE_URL = "postgresql://...paste your connection string..."
+   COACH_CODE = "pick-a-private-phrase"
+   ```
+3. Make sure your GitHub repo has a `requirements.txt` that lists `sqlalchemy` and `psycopg2-binary`, then reboot the app.
+
+Accounts and practice history then live in that database, so they survive every restart and redeploy.
+Back up first if you already have data: use the backup button below, then restore it on the sign-in page.
+"""
+
+
+def storage_panel():
+    st.markdown("**Where your data is saved**")
+    if DB_URL:
+        st.success("☁️ Saved in your cloud database. Accounts and history survive restarts and redeploys.")
+    elif on_temporary_disk():
+        st.error("This host erases local files whenever the app restarts, so accounts are NOT safe right now.")
+        st.markdown(CLOUD_HELP)
+    else:
+        st.info(f"Saved in the file `{DB_FILE.name}` next to the app. That is fine on your own computer.")
+        with st.expander("Hosting online? Turn on permanent cloud storage"):
+            st.markdown(CLOUD_HELP)
+    if st.button("Prepare a backup of all accounts and history"):
+        st.session_state.backup = backup_bytes()
+    if st.session_state.get("backup"):
+        st.download_button("⬇ Download backup", st.session_state.backup,
+                           file_name=f"science_bowl_backup_{datetime.now():%Y%m%d}.db")
+
+
 def coach_accounts():
     with st.form("join"):
         code = st.text_input("Team code students must enter to sign up (blank = anyone with the link)",
@@ -2223,8 +2518,7 @@ def coach_accounts():
             delete_user(uid)
             st.rerun()
     st.divider()
-    st.download_button("⬇ Back up all accounts and history", DB_FILE.read_bytes(),
-                       file_name=f"science_bowl_backup_{datetime.now():%Y%m%d}.db")
+    storage_panel()
 
 
 def page_team():
@@ -2385,7 +2679,26 @@ def main():
     if apply_theme():
         st.rerun()
     st.markdown(APP_CSS, unsafe_allow_html=True)
-    init_db()
+    try:
+        init_db()
+        run_app()
+    except ImportError:
+        if not DB_URL:
+            raise
+        st.error("A cloud database is set up, but `sqlalchemy` and `psycopg2-binary` are not installed. "
+                 "Add both to requirements.txt and reboot the app.")
+        st.stop()
+    except Exception as exc:
+        if type(exc).__module__.split(".")[0] not in ("psycopg2", "sqlalchemy", "sqlite3"):
+            raise
+        detail = (str(exc).splitlines() or [type(exc).__name__])[0].replace(DB_URL or "\0", "[DATABASE_URL]")
+        st.error(f"Could not reach the database ({type(exc).__name__}). Nothing was erased, and the app will work "
+                 "again as soon as it connects. If this keeps happening, check the DATABASE_URL secret.")
+        st.caption(detail[:300])
+        st.stop()
+
+
+def run_app():
     user_id = st.session_state.get("user_id")
     user = get_user(user_id) if user_id else None
     if not user:
