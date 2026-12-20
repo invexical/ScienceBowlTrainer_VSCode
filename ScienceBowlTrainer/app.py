@@ -64,6 +64,7 @@ FRONTEND_HTML = r'''<!doctype html>
 .pill{padding:6px 13px;border-radius:30px;font-size:12px;font-weight:800;letter-spacing:.09em;border:1px solid var(--line);color:var(--muted)}
 .player[data-phase="reading"] .pill,.player[data-phase="intro"] .pill{color:var(--accent);border-color:var(--accent)}
 .player[data-phase="answer"] .pill{background:var(--bad);border-color:var(--bad);color:#14060a}
+.tournament{margin:10px 0 0;font-size:14px;font-weight:700;color:var(--subject,var(--accent));overflow-wrap:anywhere}.tournament+.source{margin-top:2px}
 .source{margin:10px 0 8px;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .display{min-height:128px;border-radius:16px;background:var(--soft);padding:20px 22px;font-size:21px;line-height:1.6;font-weight:500;white-space:pre-wrap;overflow-wrap:anywhere}
 .display em{font-style:normal;color:var(--muted);font-size:16px}
@@ -125,6 +126,7 @@ kbd{border:1px solid var(--line);border-bottom-width:3px;border-radius:5px;paddi
   <span class="row"><span id="tagSubject" class="chip subject"></span><span id="tagKind" class="chip"></span><span id="tagFormat" class="chip"></span></span>
   <span id="state" class="pill" aria-live="polite">READY</span>
  </div>
+ <div class="tournament" id="tournament" hidden></div>
  <div class="source" id="source"></div>
  <div class="display" id="display"></div>
  <div id="progressArea"><div class="bar"><div class="fill" id="fill"></div></div><div class="row between details"><span id="words"></span><span id="readTime"></span></div></div>
@@ -408,7 +410,7 @@ kbd{border:1px solid var(--line);border-bottom-width:3px;border-radius:5px;paddi
   $('player').dataset.phase=phase;
   $('state').textContent={ready:'READY',intro:'ANNOUNCING',paused_intro:'PAUSED',reading:'READING',paused:'PAUSED',answer:'ANSWER NOW',review:'CHECK ANSWER',graded:'SAVED'}[phase];
   $('tagSubject').textContent=args.subject;$('tagKind').textContent=`${args.kind==='BONUS'?'Bonus':'Toss-up'} · ${args.kind==='BONUS'?10:4} pts`;$('tagFormat').textContent=args.format;
-  $('source').textContent=args.source?`📄 ${args.source}`:'';
+  $('tournament').hidden=!args.tournament;$('tournament').textContent=args.tournament?`🏆 ${args.tournament}`:'';$('source').textContent=args.source?`📄 ${args.source}`:'';
   const done=phase==='review'||phase==='graded';
   renderText();
   $('progressArea').hidden=!$('showBar').checked;
@@ -891,12 +893,30 @@ def spoken_text(q):
 
 
 def source_label(q):
-    """File name (and page) shown above the question while practising."""
-    name = re.split(r"[\\/]", clean_cell(q.get("source_file")))[-1]
-    if not name:
+    """Full path of the source file (and page) shown above the question while practising."""
+    path = clean_cell(q.get("source_file")).replace("\\", "/").strip()
+    if not path:
         return clean_cell(q.get("source")) or "Unknown source"
     page = clean_cell(q.get("source_page"))
-    return f"{name} · page {page}" if page else name
+    return f"{path} · page {page}" if page else path
+
+
+_GENERIC_FOLDER = re.compile(r"^(science.?bowl.*|rounds?|output|uploads?|data|packets?|questions?|\.|\.\.)$", re.I)
+
+
+def tournament_of(q):
+    """Tournament name taken from the folder path, e.g. '2022 MIT Packets'."""
+    path = clean_cell(q.get("source_file")).replace("\\", "/")
+    folders = [p.strip() for p in path.split("/")[:-1] if p.strip()]
+    names = []
+    for part in folders:
+        part = re.sub(r"-\d{8}T\d{6}Z(-\d+)*$", "", part).strip()   # Google Drive download suffix
+        if part and (not names or names[-1].lower() != part.lower()):
+            names.append(part)
+    for part in names:
+        if not _GENERIC_FOLDER.match(part):
+            return re.sub(r"\s*\((for release|released?)\)\s*$", "", part, flags=re.I).strip()
+    return clean_cell(q.get("source"))
 
 
 def question_google_url(question):
@@ -1646,6 +1666,8 @@ def pick(label, options, key, format_func=str, default=()):
 def question_card(q, key, states=None, notes=None, attempts=()):
     """One question with its answer, history, note and actions."""
     user = ctx["user"]
+    if tournament_of(q):
+        st.caption(md(f"🏆 {tournament_of(q)}"))
     st.caption(md(f"📄 {source_label(q)}"))
     last = attempts[-1] if attempts else None
     words = spoken_text(q).split()
@@ -2092,7 +2114,7 @@ def page_practice():
     event = ctx["reader"](
         question_id=q["_id"], instance_id=instance_id, question=q.get("question", ""),
         answer=q.get("answer", ""), subject=text_field(q, "category"), kind=kind_of(q),
-        format=format_of(q).title(), options=options_of(q), source=source_label(q),
+        format=format_of(q).title(), options=options_of(q), source=source_label(q), tournament=tournament_of(q),
         words_per_second=float(run.get("rate") or user["prefs"]["rate"]),
         auto_grade=bool(user["prefs"]["auto_grade"]),
         saved={k: saved[k] for k in ("correct", "status", "your_answer", "words_heard")} if saved else None,
