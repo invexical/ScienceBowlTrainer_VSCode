@@ -215,11 +215,37 @@ kbd{border:1px solid var(--line);border-bottom-width:3px;border-radius:5px;paddi
   $('message').hidden=false;$('message').className='message';$('message').textContent='Voice playback stopped, so the question is continuing silently.';
   resize();
  }
+ // Math problems: say "minus" for dashes. map[] sends each spoken character back to its place in the shown text.
+ function speechText(src){
+  if(!/math|physics/i.test(String(args&&args.subject||'')))return{text:src,map:Array.from({length:src.length+1},(_,i)=>i)};
+  let out='',map=[];
+  for(let i=0;i<src.length;i++){
+   const c=src[i];
+   if('-\u2212\u2013\u2014'.includes(c)){
+    const a=src[i-1]||'',b=src[i+1]||'';
+    const spaced=/\s/.test(a)&&/\s/.test(b);
+    const wordA=/[A-Za-z]{2,}$/.test(src.slice(Math.max(0,i-3),i)),wordB=/^[A-Za-z]{2,}/.test(src.slice(i+1,i+4));
+    const hyphenInWord=wordB&&!spaced&&(wordA||/[A-Za-z]/.test(a));
+    const mathy=/[\d)\]}.]/.test(a)||/[A-Za-z]/.test(a)&&!wordA||/[\s(\[{=+*\/^<>,:;]/.test(a)||!a;
+    const next=/[\w(\[{.\u221a\u03c0]/.test(b)||/\s/.test(b);
+    const dash=c==='\u2014'&&!spaced;
+    if(!hyphenInWord&&!dash&&mathy&&next){
+     const word=(/\S/.test(a)&&a!=='('&&a!=='['&&a!=='{'&&a!=='='&&a!=='+'?' ':'')+'minus ';
+     for(const ch of word){out+=ch;map.push(i);}
+     continue;
+    }
+   }
+   out+=c;map.push(i);
+  }
+  map.push(src.length);
+  return{text:out,map};
+ }
  function questionUtterance(token){
   const offset=wordStarts[shown]||0;voiceBase=shown;boundaries=false;
   const words=wordList.length-shown,speed=cap(rate()/3,0.6,2.1);voiceMaxMs=words/(1.5*speed)*1000+10000;
-  const u=makeUtterance(spokenQuestion.slice(offset));
-  u.onboundary=e=>{if(token!==voiceToken||phase!=='reading')return;boundaries=true;const at=offset+(e.charIndex||0);let i=0;while(i<wordStarts.length&&wordStarts[i]<=at)i++;shown=Math.max(shown,i);render();};
+  const sp=speechText(spokenQuestion.slice(offset));
+  const u=makeUtterance(sp.text);
+  u.onboundary=e=>{if(token!==voiceToken||phase!=='reading')return;boundaries=true;const at=offset+(sp.map[Math.min(e.charIndex||0,sp.map.length-1)]||0);let i=0;while(i<wordStarts.length&&wordStarts[i]<=at)i++;shown=Math.max(shown,i);render();};
   u.onend=()=>{if(token!==voiceToken||phase!=='reading')return;voiceActive=false;shown=wordList.length;beginAnswer('finished');};
   u.onerror=()=>{if(token!==voiceToken)return;if(phase==='intro')startReading(false);if(phase==='reading')continueSilently();};
   return u;
