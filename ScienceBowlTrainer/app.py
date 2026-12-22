@@ -219,10 +219,39 @@ kbd{border:1px solid var(--line);border-bottom-width:3px;border-radius:5px;paddi
  }
  // Math problems: say "minus" for dashes. map[] sends each spoken character back to its place in the shown text.
  function speechText(src){
-  if(!/math|physics/i.test(String(args&&args.subject||'')))return{text:src,map:Array.from({length:src.length+1},(_,i)=>i)};
+  const mp=/math|physics/i.test(String(args&&args.subject||''));
+  const NAMES={A:'aye',B:'bee',C:'see',D:'dee',E:'ee',F:'eff',G:'jee',H:'aitch',I:'eye',J:'jay',K:'kay',L:'ell',M:'em',N:'en',O:'oh',P:'pee',Q:'cue',R:'are',S:'ess',T:'tee',U:'you',V:'vee',W:'double you',X:'ex',Y:'why',Z:'zee'};
+  const sepPre=/(?<![A-Za-z0-9])[A-Z](\s*,\s*(and\s+|or\s+)?|\s+(and|or)\s+)$/,sepPost=/^(\s*,\s*(and\s+|or\s+)?|\s+(and|or)\s+)[A-Z](?![A-Za-z0-9'])/;
+  const cue=/\b(point|points|vertex|vertices|angle|triangle|variable|variables|letter|letters|side|sides|segment|line|label|labeled|labelled|vitamin|type|option|choice|answer|let|set|matrix|vector|constant|constants|integers|numbers)\s+$/i;
   let out='',map=[];
   for(let i=0;i<src.length;i++){
    const c=src[i];
+   const emit=t=>{for(const ch of t){out+=ch;map.push(i);}};
+   // A lone capital letter that is meant as a letter (A, B, C, D / point A / A) ...) is spelled out
+   if(/[A-Z]/.test(c)&&!/[A-Za-z0-9]/.test(src[i-1]||'')&&!/[A-Za-z0-9']/.test(src[i+1]||'')){
+    const before=src.slice(Math.max(0,i-30),i),after=src.slice(i+1,i+30),n=src[i+1]||'';
+    if(sepPre.test(before)||sepPost.test(after)||n===')'||n==='.'&&c!=='I'||cue.test(before)){emit(NAMES[c]);continue;}
+   }
+   if(!mp){out+=c;map.push(i);continue;}
+   // Comparison operators
+   if(c==='>'||c==='<'||c==='\u2265'||c==='\u2264'){
+    const n=src[i+1]||'',p=src[i-1]||'';
+    const eq=(c==='>'||c==='<')&&n==='=';
+    const arrow=(c==='>'&&(p==='-'||p==='='))||(c==='<'&&(n==='-'||n==='='&&false));
+    if(!arrow){
+     const base=(c==='>'||c==='\u2265')?'greater than':'less than';
+     const orEq=eq||c==='\u2265'||c==='\u2264';
+     emit(' is '+base+(orEq?' or equal to ':' '));
+     if(eq)i++;
+     continue;
+    }
+   }
+   // A single letter followed straight away by digits (x3, 3x3) is an exponent
+   if(/\d/.test(c)&&/[A-Za-z]/.test(src[i-1]||'')&&!/[A-Za-z]/.test(src[i-2]||'')){
+    emit(' to the power of ');
+    out+=c;map.push(i);continue;
+   }
+   if(c==='^'&&/[\w)]/.test(src[i-1]||'')){emit(' to the power of ');continue;}
    if('-\u2212\u2013\u2014'.includes(c)){
     const a=src[i-1]||'',b=src[i+1]||'';
     const spaced=/\s/.test(a)&&/\s/.test(b);
